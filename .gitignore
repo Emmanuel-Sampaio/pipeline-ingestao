@@ -1,0 +1,22 @@
+# Segredos e configuracao especifica da conta
+.env
+*.pem
+*.key
+credentials
+.aws/
+
+# Artefatos de build/empacotamento
+*.zip
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Editores
+.vscode/
+.idea/
+*.swp
+
+# Saidas locais
+dados_teste/
+*.log

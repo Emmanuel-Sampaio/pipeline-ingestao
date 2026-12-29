@@ -1,0 +1,30 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DispararJobDeIngestao",
+      "Effect": "Allow",
+      "Action": ["glue:StartJobRun", "glue:GetJobRun"],
+      "Resource": "arn:aws:glue:__REGIAO__:__CONTA__:job/__GLUE_JOB_NAME__"
+    },
+    {
+      "Sid": "LerMetadadosDoArquivo",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:ListBucket"],
+      "Resource": [
+        "arn:aws:s3:::__BUCKET_AUX__",
+        "arn:aws:s3:::__BUCKET_AUX__/*"
+      ]
+    },
+    {
+      "Sid": "Logs",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogGroup",
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      "Resource": "arn:aws:logs:__REGIAO__:__CONTA__:*"
+    }
+  ]
+}

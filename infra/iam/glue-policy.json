@@ -1,0 +1,56 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "LerArquivoDeEntrada",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:ListBucket"],
+      "Resource": [
+        "arn:aws:s3:::__BUCKET_AUX__",
+        "arn:aws:s3:::__BUCKET_AUX__/*"
+      ]
+    },
+    {
+      "Sid": "EscreverParquetNoDatalake",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket"],
+      "Resource": [
+        "arn:aws:s3:::__BUCKET_DATALAKE__",
+        "arn:aws:s3:::__BUCKET_DATALAKE__/*"
+      ]
+    },
+    {
+      "Sid": "LerTabelaERegistrarParticao",
+      "Effect": "Allow",
+      "Action": [
+        "glue:GetDatabase",
+        "glue:GetTable",
+        "glue:GetPartition",
+        "glue:GetPartitions",
+        "glue:CreatePartition",
+        "glue:BatchCreatePartition"
+      ],
+      "Resource": [
+        "arn:aws:glue:__REGIAO__:__CONTA__:catalog",
+        "arn:aws:glue:__REGIAO__:__CONTA__:database/__DATABASE__",
+        "arn:aws:glue:__REGIAO__:__CONTA__:table/__DATABASE__/*"
+      ]
+    },
+    {
+      "Sid": "ScriptDoJobELogs",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject"],
+      "Resource": ["arn:aws:s3:::__BUCKET_ARTEFATOS__/*"]
+    },
+    {
+      "Sid": "Logs",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogGroup",
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      "Resource": "arn:aws:logs:__REGIAO__:__CONTA__:log-group:/aws-glue/*"
+    }
+  ]
+}
