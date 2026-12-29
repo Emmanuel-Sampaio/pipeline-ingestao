@@ -1,24 +1,25 @@
 """
-Lambda disparada por evento do S3 (ObjectCreated) no bucket auxiliar.
+Lambda triggered by an S3 ObjectCreated event on the auxiliary bucket.
 
-Responsabilidade unica: traduzir o evento do S3 em um disparo do pipeline,
-repassando qual arquivo chegou. Ela NAO processa dados.
+Single responsibility: translate the S3 event into a pipeline trigger, passing
+along which file arrived. It does NOT process data.
 
-Dois modos, escolhidos por variavel de ambiente MODO:
+Two modes, selected by the MODE environment variable:
 
-    airflow      -> POST na REST API do Airflow criando um DAG run (o desenho
-                    original). Exige que o Airflow esteja acessivel pela rede
-                    a partir da Lambda.
-    glue_direto  -> start_job_run direto no Glue, sem orquestrador. Util para
-                    testar a ponta final enquanto o Airflow nao esta de pe.
+    airflow      -> POST to the Airflow REST API creating a DAG run (the
+                    original design). Requires Airflow to be reachable over the
+                    network from the Lambda.
+    glue_direct  -> start_job_run straight on Glue, with no orchestrator. Useful
+                    for exercising the tail of the pipeline while Airflow is not
+                    yet hosted.
 
-Variaveis de ambiente:
-    MODO                 "airflow" (padrao) ou "glue_direto"
-    DATABASE_GLUE        database alvo no catalogo               (obrigatoria)
-    AIRFLOW_URL          ex.: https://airflow.exemplo.com        (modo airflow)
-    AIRFLOW_DAG_ID       ex.: ingestao_catalogo                  (modo airflow)
-    AIRFLOW_TOKEN        token Bearer da REST API                (modo airflow)
-    GLUE_JOB_NAME        nome do job                             (modo glue_direto)
+Environment variables:
+    MODE                 "airflow" (default) or "glue_direct"
+    GLUE_DATABASE        target catalog database              (required)
+    AIRFLOW_URL          e.g. https://airflow.example.com      (airflow mode)
+    AIRFLOW_DAG_ID       e.g. catalog_ingestion               (airflow mode)
+    AIRFLOW_TOKEN        Bearer token for the REST API        (airflow mode)
+    GLUE_JOB_NAME        job name                             (glue_direct mode)
 """
 
 import json
@@ -29,45 +30,45 @@ import urllib.request
 
 import boto3
 
-TEMPO_LIMITE_SEGUNDOS = 15
+TIMEOUT_SECONDS = 15
 
 
-def _obrigatoria(nome):
-    valor = os.environ.get(nome)
-    if not valor:
-        raise RuntimeError(f"variavel de ambiente ausente: {nome}")
-    return valor
+def _required(name):
+    value = os.environ.get(name)
+    if not value:
+        raise RuntimeError(f"missing environment variable: {name}")
+    return value
 
 
-def arquivos_do_evento(evento):
-    """Extrai os pares (bucket, chave) do evento do S3, ja com URL-decode."""
-    extraidos = []
-    for registro in evento.get("Records", []):
-        s3 = registro.get("s3", {})
+def files_from_event(event):
+    """Extract the (bucket, key) pairs from the S3 event, URL-decoded."""
+    extracted = []
+    for record in event.get("Records", []):
+        s3 = record.get("s3", {})
         bucket = s3.get("bucket", {}).get("name")
-        chave = s3.get("object", {}).get("key")
-        if not bucket or not chave:
+        key = s3.get("object", {}).get("key")
+        if not bucket or not key:
             continue
-        # O S3 entrega a chave com encoding de URL: "a+b.csv" vira o nome errado
-        # se nao for decodificado.
-        extraidos.append((bucket, urllib.parse.unquote_plus(chave)))
-    return extraidos
+        # S3 delivers the key URL-encoded: "a+b.csv" resolves to the wrong name
+        # unless it is decoded.
+        extracted.append((bucket, urllib.parse.unquote_plus(key)))
+    return extracted
 
 
-def disparar_airflow(arquivo_s3, database):
-    """Cria um DAG run via REST API do Airflow."""
-    base = _obrigatoria("AIRFLOW_URL").rstrip("/")
-    dag_id = _obrigatoria("AIRFLOW_DAG_ID")
-    token = _obrigatoria("AIRFLOW_TOKEN")
+def trigger_airflow(input_file, database):
+    """Create a DAG run through the Airflow REST API."""
+    base = _required("AIRFLOW_URL").rstrip("/")
+    dag_id = _required("AIRFLOW_DAG_ID")
+    token = _required("AIRFLOW_TOKEN")
 
     url = f"{base}/api/v1/dags/{dag_id}/dagRuns"
-    corpo = json.dumps(
-        {"conf": {"arquivo_s3": arquivo_s3, "database": database}}
-    ).encode("utf-8")
+    body = json.dumps({"conf": {"input_file": input_file, "database": database}}).encode(
+        "utf-8"
+    )
 
-    requisicao = urllib.request.Request(
+    request = urllib.request.Request(
         url,
-        data=corpo,
+        data=body,
         method="POST",
         headers={
             "Content-Type": "application/json",
@@ -76,49 +77,49 @@ def disparar_airflow(arquivo_s3, database):
     )
 
     try:
-        with urllib.request.urlopen(requisicao, timeout=TEMPO_LIMITE_SEGUNDOS) as resposta:
-            retorno = json.loads(resposta.read() or b"{}")
-            return {"dag_run_id": retorno.get("dag_run_id"), "status": resposta.status}
-    except urllib.error.HTTPError as erro:
-        detalhe = erro.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"Airflow respondeu {erro.code}: {detalhe}") from erro
+        with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+            payload = json.loads(response.read() or b"{}")
+            return {"dag_run_id": payload.get("dag_run_id"), "status": response.status}
+    except urllib.error.HTTPError as error:
+        detail = error.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Airflow returned {error.code}: {detail}") from error
 
 
-def disparar_glue(arquivo_s3, database):
-    """Executa o job do Glue diretamente, sem orquestrador."""
-    nome_job = _obrigatoria("GLUE_JOB_NAME")
+def trigger_glue(input_file, database):
+    """Run the Glue job directly, with no orchestrator in between."""
+    job_name = _required("GLUE_JOB_NAME")
     glue = boto3.client("glue")
-    execucao = glue.start_job_run(
-        JobName=nome_job,
-        Arguments={"--arquivo_s3": arquivo_s3, "--database": database},
+    run = glue.start_job_run(
+        JobName=job_name,
+        Arguments={"--input_file": input_file, "--database": database},
     )
-    return {"job_run_id": execucao["JobRunId"]}
+    return {"job_run_id": run["JobRunId"]}
 
 
-def lambda_handler(evento, contexto):
-    database = _obrigatoria("DATABASE_GLUE")
-    modo = os.environ.get("MODO", "airflow").lower()
+def lambda_handler(event, context):
+    database = _required("GLUE_DATABASE")
+    mode = os.environ.get("MODE", "airflow").lower()
 
-    arquivos = arquivos_do_evento(evento)
-    if not arquivos:
-        print("[aviso] evento sem objetos do S3, nada a fazer")
-        return {"processados": 0}
+    files = files_from_event(event)
+    if not files:
+        print("[warn] event carried no S3 objects, nothing to do")
+        return {"processed": 0}
 
-    resultados = []
-    for bucket, chave in arquivos:
-        if not chave.lower().endswith(".csv"):
-            print(f"[info] ignorando nao-CSV: {chave}")
+    results = []
+    for bucket, key in files:
+        if not key.lower().endswith(".csv"):
+            print(f"[info] skipping non-CSV: {key}")
             continue
 
-        arquivo_s3 = f"s3://{bucket}/{chave}"
-        print(f"[info] disparando modo={modo} para {arquivo_s3}")
+        input_file = f"s3://{bucket}/{key}"
+        print(f"[info] triggering mode={mode} for {input_file}")
 
-        if modo == "glue_direto":
-            resultado = disparar_glue(arquivo_s3, database)
+        if mode == "glue_direct":
+            result = trigger_glue(input_file, database)
         else:
-            resultado = disparar_airflow(arquivo_s3, database)
+            result = trigger_airflow(input_file, database)
 
-        print(f"[info] disparado: {resultado}")
-        resultados.append({"arquivo": arquivo_s3, **resultado})
+        print(f"[info] triggered: {result}")
+        results.append({"file": input_file, **result})
 
-    return {"processados": len(resultados), "detalhes": resultados}
+    return {"processed": len(results), "details": results}

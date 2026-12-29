@@ -1,152 +1,202 @@
-# Pipeline de ingestão guiada pelo Data Catalog
+# Catalog-driven ingestion pipeline
 
-Ingestão genérica de CSV para Parquet particionado, em que **o nome do arquivo
-decide a tabela de destino** e **o Glue Data Catalog decide onde e com qual
-schema o dado é gravado**.
+Generic CSV-to-Parquet ingestion where **the file name decides the destination
+table** and the **AWS Glue Data Catalog decides where and with which schema the
+data is written**.
 
-O ganho: um único job atende N tabelas. Para ingerir uma tabela nova não se
-escreve código — basta catalogá-la e nomear o arquivo de acordo.
+The payoff: one job serves N tables. Ingesting a new table takes no code — you
+catalogue it and name the file accordingly.
 
-## Arquitetura
+## Architecture
 
 ```
-HPCC (despray)
-      │  m<nome_da_tabela>_i<timestamp>.csv
+Landing zone (file system)
+      │  m<table_name>_i<timestamp>.csv
+      │  aws s3 cp
       ▼
-Landing zone (sistema de arquivos)
-      │  DataSync  (ou aws s3 cp)
-      ▼
-S3 — bucket auxiliar
-      │  evento ObjectCreated (sufixo .csv)
+S3 — auxiliary bucket
+      │  ObjectCreated event (.csv suffix)
       ▼
 Lambda  ──────────────────┐
       │ REST API          │ start_job_run
-      ▼                   │ (modo glue_direto)
+      ▼                   │ (glue_direct mode)
 Airflow DAG               │
       │ GlueJobOperator   │
       ▼                   ▼
-          Job Glue (PySpark)
+            Glue job (PySpark)
                  │
-                 │ 1. extrai <nome_da_tabela> do nome do arquivo
-                 │ 2. get_table no catálogo  -> Location + schema + partições
-                 │ 3. lê o CSV com o schema do catálogo
-                 │ 4. grava Parquet em <Location>/<partições>/
-                 │ 5. registra a partição no catálogo
+                 │ 1. parse <table_name> out of the file name
+                 │ 2. get_table in the catalog -> Location, schema, partitions
+                 │ 3. read the CSV using the catalog schema
+                 │ 4. write Parquet to <Location>/<partitions>/
+                 │ 5. register the partition in the catalog
                  ▼
-         S3 — datalake (tabela consultável no Athena)
+         S3 — datalake (queryable in Athena)
 ```
 
-## Nomenclatura
+## File naming contract
 
 ```
-m<nome_da_tabela>_i<timestamp>.csv
-│ │                │
-│ │                └── carimbo de tempo da extração
-│ └── nome da tabela como está catalogada
-└── prefixo fixo
+m<table_name>_i<timestamp>.csv
+│ │           │
+│ │           └── extraction timestamp
+│ └── table name, exactly as catalogued — NO underscores
+└── fixed prefix
 ```
 
-O parse usa `^m(?P<tabela>.+)_i(?P<carimbo>\d+)\.csv$`. O `.+` é guloso de
-propósito: se o nome da tabela contiver `_i`, o corte acontece no **último**
-`_i` seguido de dígitos, que é o carimbo.
+The pattern is `^m(?P<table>[^_]+)_i(?P<stamp>\d+)\.csv$`. The table group is
+`[^_]+`, so **the name is read only up to the first underscore**:
 
-## Decisões de projeto
+| File | Result |
+|---|---|
+| `mAlunos_i20261229.csv` | ingests into table `alunos` |
+| `mclientes_i20261229.csv` | ingests into table `clientes` |
+| `mAlunos_setimo_ano_i20261229.csv` | **rejected** — table name contains underscores |
+| `clientes_i20261229.csv` | **rejected** — missing the `m` prefix |
 
-**O schema vem do catálogo, não de inferência.** Ler o CSV com
-`inferSchema` faz os tipos mudarem de uma carga para outra conforme o conteúdo
-— uma coluna que só tinha dígitos vira `int`, e na semana seguinte vira
-`string`. Usando as colunas declaradas na tabela, o contrato é estável.
+Rejecting the ambiguous case is deliberate. Allowing underscores would make
+`mAlunos_setimo_ano_i123.csv` parseable as several different tables depending on
+where the split happens; failing is better than guessing wrong and writing data
+into the wrong location.
 
-**O particionamento segue o que a tabela declara.** O job lê
-`PartitionKeys` do catálogo e deriva os valores da data de ingestão. Uma tabela
-com `dt` recebe `dt=20261229/`; uma com `ano/mes/dia` recebe
-`ano=2026/mes=12/dia=29/`. A mesma lógica serve para as duas sem `if` no código.
+## Design decisions
 
-**Partições em formato Hive (`chave=valor`).** Gravar em uma pasta
-`20261229/` simples deixa o dado no S3 mas **invisível** para o Athena: sem o
-par chave=valor não há como o catálogo saber a que partição aquele diretório
-corresponde. O job também registra a partição explicitamente via
-`create_partition` — gravar o Parquet não basta para tornar o dado consultável.
+**A missing table is a hard failure.** The job never creates tables. An
+unknown name means either a typo in the file or a table nobody declared yet, and
+auto-creating would hide both mistakes — along with whatever schema the CSV
+happened to have that day.
 
-**A Lambda não processa dados.** Ela só traduz o evento do S3 em um
-disparo, repassando qual arquivo chegou. Processamento fica no Glue, onde há
-Spark e onde a falha é observável.
+**The schema comes from the catalog, not from inference.** Reading with
+`inferSchema` lets types drift between loads: a column holding only digits
+becomes `int` this week and `string` the next. Using the declared columns keeps
+the contract stable.
 
-**A validação do nome acontece antes do Glue.** A DAG rejeita arquivo fora
-do padrão numa task Python de segundos, em vez de gastar o tempo mínimo de
-cobrança de um job run para descobrir o mesmo erro.
+**Partitioning follows what the table declares.** The job reads
+`PartitionKeys` from the catalog and derives the values from the ingestion date.
+A table with `dt` gets `dt=20261229/`; one with `year/month/day` gets
+`year=2026/month=12/day=29/`. The same code path serves both, with no branching.
 
-## Sobre o Airflow
+**Hive-style partitions (`key=value`).** Writing into a plain `20261229/`
+folder puts the data in S3 but leaves it **invisible** to Athena: without the
+key=value pair the catalog cannot tell which partition a directory belongs to.
+The job also registers the partition explicitly via `create_partition` —
+writing the Parquet is not enough to make the data queryable.
 
-A Lambda tem dois modos, por variável de ambiente `MODO`:
+**The Lambda does not process data.** It only translates the S3 event into a
+trigger, passing along which file arrived. Processing stays in Glue, where Spark
+lives and where failures are observable.
 
-| Modo | Comportamento | Quando usar |
+**Name validation happens before Glue.** The DAG rejects a malformed name in
+a Python task that takes seconds, instead of spending a job run's minimum billed
+runtime to discover the same error.
+
+## About Airflow
+
+The Lambda has two modes, via the `MODE` environment variable:
+
+| Mode | Behaviour | When |
 |---|---|---|
-| `airflow` | `POST /api/v1/dags/{id}/dagRuns` na REST API | orquestração completa, com retry e visibilidade |
-| `glue_direto` | `start_job_run` no Glue | validar a ponta final sem Airflow de pé |
+| `airflow` | `POST /api/v1/dags/{id}/dagRuns` on the REST API | full orchestration, with retries and visibility |
+| `glue_direct` | `start_job_run` on Glue | exercise the tail of the pipeline with no Airflow running |
 
-**MWAA (Airflow gerenciado) não é usado aqui.** Além do custo — o menor
-ambiente passa de US$ 300/mês — a conta de estudos em que isto foi desenvolvido
-não tem assinatura do serviço (`SubscriptionRequiredException`). Para o modo
-`airflow`, o Airflow precisa estar self-hosted e alcançável pela Lambda;
-rodando apenas em Docker local ele não recebe a chamada.
+**MWAA (managed Airflow) is not used here.** Beyond the cost — the smallest
+environment runs past US$300/month — the study account this was built on has no
+subscription for the service (`SubscriptionRequiredException`). For `airflow`
+mode the scheduler must be self-hosted and reachable from the Lambda; running
+only in local Docker, it never receives the call.
 
-## Sobre o DataSync
+## About DataSync
 
-O desenho original move o arquivo da landing zone para o S3 com DataSync. Vale
-saber que o DataSync é feito para transferência **em lote e agendada** de
-volumes grandes: ele tem sobrecarga por execução de tarefa e não é
-event-driven. Para arquivos pequenos e avulsos, um `aws s3 cp` no fim do
-despray chega ao mesmo resultado com menos peças móveis e menos latência.
-DataSync passa a valer a pena quando há muitos arquivos, verificação de
-integridade e retomada de transferência interrompida.
+An earlier design moved the file from the landing zone to S3 with DataSync. It
+was dropped: reading from a file system requires a **DataSync agent**, and AWS
+requires the agent to run on an instance of **at least `2xlarge` (8 vCPU,
+32 GiB RAM)**. Agentless DataSync exists, but only between AWS storage services
+(EFS/FSx/S3), which would mean putting the landing zone on EFS.
 
-## Estrutura
+For small, individual files a plain `aws s3 cp` at the end of the extraction
+reaches the same place with fewer moving parts and less latency. DataSync starts
+to pay off with many files, integrity verification and resumable transfers.
+
+## Layout
 
 ```
-glue/job_ingestao.py              job PySpark — o núcleo
-lambda/handler.py                 S3 event -> Airflow ou Glue
+glue/ingestion_job.py             PySpark job — the core
+lambda/handler.py                 S3 event -> Airflow or Glue
 airflow/dags/
-  dag_ingestao_catalogo.py        DAG sob demanda, acionada por conf
+  catalog_ingestion_dag.py        on-demand DAG, driven by conf
 infra/
-  deploy.ps1                      provisionamento idempotente
-  iam/*.json                      políticas com placeholders __CHAVE__
-.env.example                      modelo de configuração
+  deploy.ps1                      idempotent provisioning
+  iam/*.json                      policies with __KEY__ placeholders
+  example-table.json              sample catalogued table
+.env.example                      configuration template
 ```
 
-## Como rodar
+## Running it
 
 ```powershell
 # 1. configure
-cp .env.example .env    # preencha CONTA, REGIAO, buckets e DATABASE
+cp .env.example .env    # fill in ACCOUNT, REGION, buckets and DATABASE
 
-# 2. provisione (buckets, roles, job Glue, Lambda, gatilho do S3)
+# 2. provision (buckets, roles, Glue job, Lambda, S3 trigger)
 .\infra\deploy.ps1
 
-# 3. catalogue a tabela de destino, se ainda não existir,
-#    com as PartitionKeys desejadas e o Location apontando para o datalake
+# 3. catalogue the destination table, if it does not exist yet, with the
+#    partition keys you want and Location pointing into the datalake bucket
 
-# 4. teste
-aws s3 cp exemplo.csv s3://<bucket-aux>/mclientes_i20261229120000.csv
+# 4. test
+aws s3 cp sample.csv s3://<aux-bucket>/mclientes_i20261229120000.csv
 ```
 
-Para reenviar apenas o código, sem mexer na infra:
+To re-upload code only, leaving the infrastructure alone:
 
 ```powershell
-.\infra\deploy.ps1 -SomenteCodigo
+.\infra\deploy.ps1 -CodeOnly
 ```
 
-## Requisitos
+**Concurrency has to be raised explicitly.** Glue defaults a job to
+`MaxConcurrentRuns = 1`. Several files landing at once each trigger their own
+run, and the extras come back as `ConcurrentRunsExceededException` — then
+disappear for good once the Lambda's async retries are spent. The deploy sets
+`MAX_CONCURRENT_RUNS` (default 4) to match the DAG's `max_active_runs`.
 
-- AWS CLI v2 autenticada
+## Validated run
+
+End-to-end on a real account, all three paths exercised:
+
+| Input | Outcome |
+|---|---|
+| `mclientes_i…csv` (5 rows) | **SUCCEEDED** — wrote `dt=20261229/part-00000-….snappy.parquet`, partition registered, 85s |
+| `mAlunos_setimo_ano_i…csv` | **FAILED** — `does not match the required pattern … must not contain underscores` |
+| `mfantasma_i…csv` | **FAILED** — `Table 'fantasma' does not exist … this job never creates tables` |
+
+Athena over the successful load returned:
+
+| dt | cidade | qtd | total |
+|---|---|---|---|
+| 20261229 | Recife | 2 | 1290.25 |
+| 20261229 | Natal | 1 | 1200.0 |
+| 20261229 | Fortaleza | 2 | 193.25 |
+
+The sums confirm the amount column landed as a real `double` rather than a
+string.
+
+## Requirements
+
+- AWS CLI v2, authenticated
 - Glue 4.0 (Spark 3.3)
-- Airflow 2.x com `apache-airflow-providers-amazon` (apenas no modo `airflow`)
+- Airflow 2.x with `apache-airflow-providers-amazon` (only for `airflow` mode)
 
-## Pontos em aberto
+## Known gaps
 
-- Não há deduplicação: reingerir o mesmo arquivo no mesmo dia acrescenta as
-  linhas de novo na partição. Resolver exige chave de negócio e `MERGE`
-  (Iceberg/Delta) ou sobrescrita da partição.
-- Tipos complexos (`array`, `struct`, `map`) não são suportados a partir de CSV;
-  o job avisa e trata a coluna como string.
-- O arquivo de entrada não é movido nem arquivado após o processamento.
+- No deduplication: re-ingesting the same file on the same day appends the rows
+  again to the partition. Fixing it needs a business key plus `MERGE`
+  (Iceberg/Delta) or partition overwrite.
+- Complex types (`array`, `struct`, `map`) are not supported from CSV; the job
+  warns and treats the column as a string.
+- The input file is neither moved nor archived after processing.
+- A table name cannot contain underscores, by construction. Existing tables
+  named `sales_raw` or similar cannot be targeted without renaming them or
+  relaxing the pattern.
+- When `start_job_run` fails for a reason the Lambda cannot fix, the event is
+  lost after the two async retries. A dead-letter queue on the Lambda would make
+  those drops visible.

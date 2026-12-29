@@ -1,178 +1,213 @@
 <#
-    Provisiona o pipeline inteiro a partir do .env na raiz do projeto.
+    Provisions the whole pipeline from the .env file at the project root.
 
-    O script e idempotente: rodar de novo atualiza o que mudou em vez de
-    falhar por "ja existe".
+    The script is idempotent: running it again updates what changed instead of
+    failing with "already exists".
 
-    Uso:
-        .\infra\deploy.ps1              # cria/atualiza tudo
-        .\infra\deploy.ps1 -SomenteCodigo   # so reenvia job Glue + Lambda
+    Usage:
+        .\infra\deploy.ps1            # create/update everything
+        .\infra\deploy.ps1 -CodeOnly  # re-upload Glue job + Lambda only
 #>
 [CmdletBinding()]
 param(
-    [switch]$SomenteCodigo
+    [switch]$CodeOnly
 )
 
 $ErrorActionPreference = 'Stop'
-$raiz = Split-Path $PSScriptRoot -Parent
+$root = Split-Path $PSScriptRoot -Parent
 
-# ---------------------------------------------------------------- configuracao
-$caminhoEnv = Join-Path $raiz '.env'
-if (-not (Test-Path $caminhoEnv)) {
-    throw "Arquivo .env nao encontrado. Copie .env.example para .env e preencha."
+# --------------------------------------------------------------- configuration
+$envPath = Join-Path $root '.env'
+if (-not (Test-Path $envPath)) {
+    throw ".env not found. Copy .env.example to .env and fill it in."
 }
 
 $cfg = @{}
-Get-Content $caminhoEnv | ForEach-Object {
-    $linha = $_.Trim()
-    if ($linha -and -not $linha.StartsWith('#') -and $linha.Contains('=')) {
-        $partes = $linha.Split('=', 2)
-        $cfg[$partes[0].Trim()] = $partes[1].Trim()
+Get-Content $envPath | ForEach-Object {
+    $line = $_.Trim()
+    if ($line -and -not $line.StartsWith('#') -and $line.Contains('=')) {
+        $parts = $line.Split('=', 2)
+        $cfg[$parts[0].Trim()] = $parts[1].Trim()
     }
 }
 
-foreach ($obrigatoria in @('CONTA', 'REGIAO', 'BUCKET_AUX', 'BUCKET_DATALAKE',
-        'BUCKET_ARTEFATOS', 'DATABASE', 'GLUE_JOB_NAME', 'GLUE_ROLE_NAME',
-        'LAMBDA_NAME', 'LAMBDA_ROLE_NAME', 'MODO')) {
-    if (-not $cfg[$obrigatoria]) { throw "Falta a chave '$obrigatoria' no .env" }
+foreach ($required in @('ACCOUNT', 'REGION', 'AUX_BUCKET', 'DATALAKE_BUCKET',
+        'ARTIFACTS_BUCKET', 'DATABASE', 'GLUE_JOB_NAME', 'GLUE_ROLE_NAME',
+        'LAMBDA_NAME', 'LAMBDA_ROLE_NAME', 'MODE')) {
+    if (-not $cfg[$required]) { throw "missing key '$required' in .env" }
 }
 
-$env:AWS_DEFAULT_REGION = $cfg.REGIAO
+# Several files landing at once each trigger their own run. With the Glue
+# default of 1, the extra runs are refused with ConcurrentRunsExceededException
+# and are lost once the Lambda's async retries are exhausted.
+if (-not $cfg.MAX_CONCURRENT_RUNS) { $cfg.MAX_CONCURRENT_RUNS = '4' }
 
-function Escrever($texto) { Write-Host "==> $texto" -ForegroundColor Cyan }
+$env:AWS_DEFAULT_REGION = $cfg.REGION
 
-# Substitui os placeholders __X__ de um JSON de politica e grava num temporario.
-function Renderizar($arquivoOrigem) {
-    $conteudo = Get-Content $arquivoOrigem -Raw
-    foreach ($chave in $cfg.Keys) {
-        $conteudo = $conteudo.Replace("__${chave}__", $cfg[$chave])
+function Say($text) { Write-Host "==> $text" -ForegroundColor Cyan }
+
+<#
+    Runs an aws command purely to check whether a resource exists, returning
+    $true when the exit code is 0.
+
+    On Windows PowerShell 5.1 any line a native executable writes to stderr is
+    turned into a NativeCommandError while $ErrorActionPreference = 'Stop'.
+    Since "does not exist" is exactly the case that writes to stderr, the
+    preference has to be relaxed here -- without this the probe aborts the run.
+#>
+function Test-Resource([scriptblock]$block) {
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $block 2>$null | Out-Null
+        return ($LASTEXITCODE -eq 0)
     }
-    $destino = Join-Path $env:TEMP ("render-" + (Split-Path $arquivoOrigem -Leaf))
-    Set-Content -Path $destino -Value $conteudo -Encoding ascii
-    return $destino
+    finally { $ErrorActionPreference = $previous }
 }
 
-function Garantir-Bucket($nome) {
-    aws s3api head-bucket --bucket $nome 2>$null
-    if ($LASTEXITCODE -ne 0) {
-        Escrever "criando bucket s3://$nome"
-        if ($cfg.REGIAO -eq 'us-east-1') {
-            aws s3api create-bucket --bucket $nome | Out-Null
+# Replaces the __KEY__ placeholders of a policy document and writes a temp file.
+function Render($sourceFile) {
+    $content = Get-Content $sourceFile -Raw
+    foreach ($key in $cfg.Keys) {
+        $content = $content.Replace("__${key}__", $cfg[$key])
+    }
+    $target = Join-Path $env:TEMP ("render-" + (Split-Path $sourceFile -Leaf))
+    Set-Content -Path $target -Value $content -Encoding ascii
+    return $target
+}
+
+function Ensure-Bucket($name) {
+    if (-not (Test-Resource { aws s3api head-bucket --bucket $name })) {
+        Say "creating bucket s3://$name"
+        if ($cfg.REGION -eq 'us-east-1') {
+            aws s3api create-bucket --bucket $name | Out-Null
         }
         else {
-            aws s3api create-bucket --bucket $nome `
-                --create-bucket-configuration "LocationConstraint=$($cfg.REGIAO)" | Out-Null
+            aws s3api create-bucket --bucket $name `
+                --create-bucket-configuration "LocationConstraint=$($cfg.REGION)" | Out-Null
         }
-        # Bloquear acesso publico e o padrao seguro para bucket de dados.
-        aws s3api put-public-access-block --bucket $nome --public-access-block-configuration `
+        # Blocking public access is the safe default for a data bucket.
+        aws s3api put-public-access-block --bucket $name --public-access-block-configuration `
             'BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true' | Out-Null
     }
-    else { Escrever "bucket s3://$nome ja existe" }
+    else { Say "bucket s3://$name already exists" }
 }
 
-function Garantir-Role($nomeRole, $arquivoTrust, $arquivoPolitica, $nomePolitica) {
-    aws iam get-role --role-name $nomeRole 2>$null | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        Escrever "criando role $nomeRole"
-        aws iam create-role --role-name $nomeRole `
-            --assume-role-policy-document "file://$(Renderizar $arquivoTrust)" | Out-Null
+function Ensure-Role($roleName, $trustFile, $policyFile, $policyName) {
+    if (-not (Test-Resource { aws iam get-role --role-name $roleName })) {
+        Say "creating role $roleName"
+        aws iam create-role --role-name $roleName `
+            --assume-role-policy-document "file://$(Render $trustFile)" | Out-Null
     }
-    else { Escrever "role $nomeRole ja existe" }
+    else { Say "role $roleName already exists" }
 
-    Escrever "aplicando politica $nomePolitica em $nomeRole"
-    aws iam put-role-policy --role-name $nomeRole --policy-name $nomePolitica `
-        --policy-document "file://$(Renderizar $arquivoPolitica)" | Out-Null
+    Say "applying policy $policyName to $roleName"
+    aws iam put-role-policy --role-name $roleName --policy-name $policyName `
+        --policy-document "file://$(Render $policyFile)" | Out-Null
 }
 
-# ------------------------------------------------------------------ execucao
-if (-not $SomenteCodigo) {
-    Escrever 'BUCKETS'
-    Garantir-Bucket $cfg.BUCKET_AUX
-    Garantir-Bucket $cfg.BUCKET_DATALAKE
-    Garantir-Bucket $cfg.BUCKET_ARTEFATOS
+# -------------------------------------------------------------------- execution
+if (-not $CodeOnly) {
+    Say 'BUCKETS'
+    Ensure-Bucket $cfg.AUX_BUCKET
+    Ensure-Bucket $cfg.DATALAKE_BUCKET
+    Ensure-Bucket $cfg.ARTIFACTS_BUCKET
 
-    Escrever 'IAM'
-    Garantir-Role $cfg.GLUE_ROLE_NAME `
+    Say 'IAM'
+    Ensure-Role $cfg.GLUE_ROLE_NAME `
         (Join-Path $PSScriptRoot 'iam\glue-trust.json') `
-        (Join-Path $PSScriptRoot 'iam\glue-policy.json') 'ingestao-glue'
-    Garantir-Role $cfg.LAMBDA_ROLE_NAME `
+        (Join-Path $PSScriptRoot 'iam\glue-policy.json') 'ingestion-glue'
+    Ensure-Role $cfg.LAMBDA_ROLE_NAME `
         (Join-Path $PSScriptRoot 'iam\lambda-trust.json') `
-        (Join-Path $PSScriptRoot 'iam\lambda-policy.json') 'ingestao-lambda'
+        (Join-Path $PSScriptRoot 'iam\lambda-policy.json') 'ingestion-lambda'
 
-    # A propagacao do IAM nao e instantanea; criar o job logo apos a role
-    # costuma falhar com "role nao pode ser assumida".
-    Escrever 'aguardando propagacao do IAM (15s)'
+    # IAM propagation is not instantaneous; creating the job right after the role
+    # usually fails with "role cannot be assumed".
+    Say 'waiting for IAM propagation (15s)'
     Start-Sleep -Seconds 15
 }
 
-Escrever 'SCRIPT DO JOB GLUE'
-$scriptS3 = "s3://$($cfg.BUCKET_ARTEFATOS)/scripts/job_ingestao.py"
-aws s3 cp (Join-Path $raiz 'glue\job_ingestao.py') $scriptS3 | Out-Null
-Escrever "enviado para $scriptS3"
+Say 'GLUE JOB SCRIPT'
+$scriptS3 = "s3://$($cfg.ARTIFACTS_BUCKET)/scripts/ingestion_job.py"
+aws s3 cp (Join-Path $root 'glue\ingestion_job.py') $scriptS3 | Out-Null
+Say "uploaded to $scriptS3"
 
-Escrever 'JOB GLUE'
-$roleGlueArn = "arn:aws:iam::$($cfg.CONTA):role/$($cfg.GLUE_ROLE_NAME)"
-$comandoJob = "Name=glueetl,ScriptLocation=$scriptS3,PythonVersion=3"
-$argsPadrao = "{`"--database`":`"$($cfg.DATABASE)`",`"--enable-metrics`":`"true`",`"--job-language`":`"python`"}"
+Say 'GLUE JOB'
+$glueRoleArn = "arn:aws:iam::$($cfg.ACCOUNT):role/$($cfg.GLUE_ROLE_NAME)"
+$jobCommand = "Name=glueetl,ScriptLocation=$scriptS3,PythonVersion=3"
 
-aws glue get-job --job-name $cfg.GLUE_JOB_NAME 2>$null | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    Escrever "criando job $($cfg.GLUE_JOB_NAME)"
-    aws glue create-job --name $cfg.GLUE_JOB_NAME --role $roleGlueArn `
-        --command $comandoJob --default-arguments $argsPadrao `
+# JSON goes through a file: passed inline, PowerShell strips the double quotes
+# and the aws CLI receives {--database:estudos}, which is not valid JSON.
+$defaultArgsFile = Join-Path $env:TEMP 'glue-default-args.json'
+@{
+    '--database'       = $cfg.DATABASE
+    '--enable-metrics' = 'true'
+    '--job-language'   = 'python'
+} | ConvertTo-Json -Compress | Set-Content -Path $defaultArgsFile -Encoding ascii
+
+if (-not (Test-Resource { aws glue get-job --job-name $cfg.GLUE_JOB_NAME })) {
+    Say "creating job $($cfg.GLUE_JOB_NAME)"
+    aws glue create-job --name $cfg.GLUE_JOB_NAME --role $glueRoleArn `
+        --command $jobCommand --default-arguments "file://$defaultArgsFile" `
         --glue-version '4.0' --number-of-workers 2 --worker-type 'G.1X' `
+        --execution-property "MaxConcurrentRuns=$($cfg.MAX_CONCURRENT_RUNS)" `
         --max-retries 0 --timeout 20 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "failed to create the Glue job" }
 }
 else {
-    Escrever "atualizando job $($cfg.GLUE_JOB_NAME)"
-    $update = "Role=$roleGlueArn,Command={Name=glueetl,ScriptLocation=$scriptS3,PythonVersion=3},GlueVersion=4.0,NumberOfWorkers=2,WorkerType=G.1X,MaxRetries=0,Timeout=20"
+    Say "updating job $($cfg.GLUE_JOB_NAME)"
+    $update = "Role=$glueRoleArn,Command={Name=glueetl,ScriptLocation=$scriptS3,PythonVersion=3},GlueVersion=4.0,NumberOfWorkers=2,WorkerType=G.1X,MaxRetries=0,Timeout=20,ExecutionProperty={MaxConcurrentRuns=$($cfg.MAX_CONCURRENT_RUNS)}"
     aws glue update-job --job-name $cfg.GLUE_JOB_NAME --job-update $update | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "failed to update the Glue job" }
 }
 
-Escrever 'LAMBDA'
-$pacote = Join-Path $env:TEMP 'lambda-ingestao.zip'
-if (Test-Path $pacote) { Remove-Item $pacote -Force }
-Compress-Archive -Path (Join-Path $raiz 'lambda\handler.py') -DestinationPath $pacote
+Say 'LAMBDA'
+$package = Join-Path $env:TEMP 'ingestion-lambda.zip'
+if (Test-Path $package) { Remove-Item $package -Force }
+Compress-Archive -Path (Join-Path $root 'lambda\handler.py') -DestinationPath $package
 
-$roleLambdaArn = "arn:aws:iam::$($cfg.CONTA):role/$($cfg.LAMBDA_ROLE_NAME)"
-$variaveis = "MODO=$($cfg.MODO),DATABASE_GLUE=$($cfg.DATABASE),GLUE_JOB_NAME=$($cfg.GLUE_JOB_NAME)"
-if ($cfg.MODO -eq 'airflow') {
-    $variaveis += ",AIRFLOW_URL=$($cfg.AIRFLOW_URL),AIRFLOW_DAG_ID=$($cfg.AIRFLOW_DAG_ID),AIRFLOW_TOKEN=$($cfg.AIRFLOW_TOKEN)"
+$lambdaRoleArn = "arn:aws:iam::$($cfg.ACCOUNT):role/$($cfg.LAMBDA_ROLE_NAME)"
+$variables = "MODE=$($cfg.MODE),GLUE_DATABASE=$($cfg.DATABASE),GLUE_JOB_NAME=$($cfg.GLUE_JOB_NAME)"
+if ($cfg.MODE -eq 'airflow') {
+    $variables += ",AIRFLOW_URL=$($cfg.AIRFLOW_URL),AIRFLOW_DAG_ID=$($cfg.AIRFLOW_DAG_ID),AIRFLOW_TOKEN=$($cfg.AIRFLOW_TOKEN)"
 }
 
-aws lambda get-function --function-name $cfg.LAMBDA_NAME 2>$null | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    Escrever "criando lambda $($cfg.LAMBDA_NAME)"
+if (-not (Test-Resource { aws lambda get-function --function-name $cfg.LAMBDA_NAME })) {
+    Say "creating lambda $($cfg.LAMBDA_NAME)"
     aws lambda create-function --function-name $cfg.LAMBDA_NAME `
         --runtime python3.12 --handler handler.lambda_handler `
-        --role $roleLambdaArn --zip-file "fileb://$pacote" `
+        --role $lambdaRoleArn --zip-file "fileb://$package" `
         --timeout 30 --memory-size 256 `
-        --environment "Variables={$variaveis}" | Out-Null
+        --environment "Variables={$variables}" | Out-Null
 }
 else {
-    Escrever "atualizando lambda $($cfg.LAMBDA_NAME)"
+    Say "updating lambda $($cfg.LAMBDA_NAME)"
     aws lambda update-function-code --function-name $cfg.LAMBDA_NAME `
-        --zip-file "fileb://$pacote" | Out-Null
+        --zip-file "fileb://$package" | Out-Null
     aws lambda wait function-updated --function-name $cfg.LAMBDA_NAME
     aws lambda update-function-configuration --function-name $cfg.LAMBDA_NAME `
-        --environment "Variables={$variaveis}" | Out-Null
+        --environment "Variables={$variables}" | Out-Null
 }
 
-if (-not $SomenteCodigo) {
-    Escrever 'GATILHO S3 -> LAMBDA'
-    $idPermissao = 'permitir-invocacao-do-s3'
-    aws lambda add-permission --function-name $cfg.LAMBDA_NAME `
-        --statement-id $idPermissao --action 'lambda:InvokeFunction' `
-        --principal s3.amazonaws.com `
-        --source-arn "arn:aws:s3:::$($cfg.BUCKET_AUX)" `
-        --source-account $cfg.CONTA 2>$null | Out-Null
+if (-not $CodeOnly) {
+    Say 'S3 -> LAMBDA TRIGGER'
+    # Re-running the deploy finds the permission already there: the error is
+    # expected and ignored.
+    $statementId = 'allow-invoke-from-s3'
+    Test-Resource {
+        aws lambda add-permission --function-name $cfg.LAMBDA_NAME `
+            --statement-id $statementId --action 'lambda:InvokeFunction' `
+            --principal s3.amazonaws.com `
+            --source-arn "arn:aws:s3:::$($cfg.AUX_BUCKET)" `
+            --source-account $cfg.ACCOUNT
+    } | Out-Null
 
     $lambdaArn = aws lambda get-function --function-name $cfg.LAMBDA_NAME `
         --query 'Configuration.FunctionArn' --output text
-    $notificacao = @{
+    $notification = @{
         LambdaFunctionConfigurations = @(
             @{
-                Id                = 'csv-na-landing'
+                Id                = 'csv-landed'
                 LambdaFunctionArn = $lambdaArn
                 Events            = @('s3:ObjectCreated:*')
                 Filter            = @{ Key = @{ FilterRules = @(@{ Name = 'suffix'; Value = '.csv' }) } }
@@ -180,14 +215,14 @@ if (-not $SomenteCodigo) {
         )
     } | ConvertTo-Json -Depth 10
 
-    $arquivoNotificacao = Join-Path $env:TEMP 'notificacao-s3.json'
-    Set-Content -Path $arquivoNotificacao -Value $notificacao -Encoding ascii
-    aws s3api put-bucket-notification-configuration --bucket $cfg.BUCKET_AUX `
-        --notification-configuration "file://$arquivoNotificacao" | Out-Null
-    Remove-Item $arquivoNotificacao -Force
-    Escrever "gatilho configurado em s3://$($cfg.BUCKET_AUX) (sufixo .csv)"
+    $notificationFile = Join-Path $env:TEMP 's3-notification.json'
+    Set-Content -Path $notificationFile -Value $notification -Encoding ascii
+    aws s3api put-bucket-notification-configuration --bucket $cfg.AUX_BUCKET `
+        --notification-configuration "file://$notificationFile" | Out-Null
+    Remove-Item $notificationFile -Force
+    Say "trigger configured on s3://$($cfg.AUX_BUCKET) (.csv suffix)"
 }
 
 Write-Host ''
-Write-Host 'Deploy concluido.' -ForegroundColor Green
-Write-Host "Teste com:  aws s3 cp exemplo.csv s3://$($cfg.BUCKET_AUX)/mminha_tabela_i$(Get-Date -Format 'yyyyMMddHHmmss').csv"
+Write-Host 'Deploy complete.' -ForegroundColor Green
+Write-Host "Try it:  aws s3 cp sample.csv s3://$($cfg.AUX_BUCKET)/mmytable_i$(Get-Date -Format 'yyyyMMddHHmmss').csv"
